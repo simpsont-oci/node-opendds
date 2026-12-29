@@ -1,0 +1,68 @@
+name: macOS multicast probe
+on: push
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sw_vers; ifconfig en0; route -n get 239.255.0.1 || true
+          cc -o mcast mcast.c
+          ps -axo user,pid,ppid,command | grep -iE 'runner|hosted' | grep -v grep | cut -c1-160
+      - name: plain
+        run: ./probe.sh plain
+      - name: sudo
+        run: sudo ./probe.sh sudo
+      - name: ssh to localhost
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/probe
+          cat ~/.ssh/probe.pub >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+          nc -z 127.0.0.1 22 && echo "sshd already on" || {
+            sudo launchctl enable system/com.openssh.sshd
+            sudo launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist || sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist
+            sleep 2; }
+          ssh -i ~/.ssh/probe -o StrictHostKeyChecking=no -o BatchMode=yes "$USER@127.0.0.1" "$PWD/probe.sh ssh" || echo "RESULT ssh: could not run"
+      - name: launchd daemon running as runner user
+        run: |
+          P=/Library/LaunchDaemons/probe.daemon.plist
+          sudo tee $P >/dev/null <<X
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>Label</key><string>probe.daemon</string>
+          <key>UserName</key><string>$USER</string>
+          <key>ProgramArguments</key><array><string>$PWD/probe.sh</string><string>daemon</string></array>
+          <key>RunAtLoad</key><true/>
+          <key>StandardOutPath</key><string>/tmp/daemon.log</string>
+          <key>StandardErrorPath</key><string>/tmp/daemon.log</string>
+          </dict></plist>
+          X
+          sudo launchctl bootstrap system $P || true
+          sleep 12; cat /tmp/daemon.log || echo "RESULT daemon: no output"
+      - name: allowed-addresses preference
+        run: |
+          for k in AllowedEthernetLocalNetworkAddresses AllowedWiFiLocalNetworkAddresses; do
+            sudo defaults write com.apple.network.local-network $k -array "0.0.0.0/0" "224.0.0.0/4" "239.255.0.0/16"
+          done
+          sudo defaults read com.apple.network.local-network
+          ./probe.sh prefs-no-restart
+          sudo killall cfprefsd nehelper nesessionmanager networkd symptomsd || true
+          sleep 5
+          ./probe.sh prefs-daemons-restarted
+      - name: plain again
+        if: always()
+        run: ./probe.sh plain-again
+      - name: loopback route (control)
+        if: always()
+        run: |
+          sudo route -n add -net 239.255.0.0/16 -interface lo0
+          ./mcast recv 127.0.0.1 & r=$!; sleep 1; ./mcast send 127.0.0.1
+          wait $r && echo "RESULT loopback: PASS" || echo "RESULT loopback: FAIL"
